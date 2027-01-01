@@ -27,6 +27,15 @@ namespace
 		}
 	}
 
+	// Data/SKSE/Plugins/IdleCam.log
+	void Log(const std::string& text)
+	{
+		static bool first = true;
+		std::ofstream file("Data/SKSE/Plugins/IdleCam.log", first ? std::ios::trunc : std::ios::app);
+		first = false;
+		file << text << '\n';
+	}
+
 	struct UpdateHook
 	{
 		static void thunk(RE::PlayerCharacter* player, float delta)
@@ -39,44 +48,56 @@ namespace
 				LoadIni();
 			}
 
+			static float logTimer = 0.0f;
+			const bool doLog = (logTimer += delta) >= 2.0f;
+			if (doLog) logTimer = 0.0f;
+
 			const auto root = player->Get3D(false);
-			if (!root || delta <= 0.0f) return;
+			const auto rootNode = root ? root->AsNode() : nullptr;
+			if (!rootNode || delta <= 0.0f) return;
 			const auto cam = root->GetObjectByName("Camera3rd [Cam3]");
 			const auto head = root->GetObjectByName("NPC Head [Head]");
-			if (!cam || !head || !cam->parent) return;
-
-			static RE::NiAVObject* lastRoot = nullptr;
-			static float rest = 0.0f;
-			static float current = 0.0f;
-			static RE::NiPoint3 lastPos;
-			if (root != lastRoot) {  // doi skeleton / load game
-				lastRoot = root;
-				rest = cam->local.translate.z;
-				current = 0.0f;
-				lastPos = player->GetPosition();
+			if (!cam || !head) {
+				if (doLog) Log("khong tim thay xuong Cam3 hoac Head");
+				return;
 			}
 
+			// node rieng de SmoothCam bam theo, animation khong ghi de duoc
+			auto target = root->GetObjectByName("IdleCamTarget");
+			if (!target) {
+				const auto node = RE::NiNode::Create(0);
+				if (!node) return;
+				node->name = "IdleCamTarget";
+				rootNode->AttachChild(node, true);
+				target = node;
+				Log("da tao node IdleCamTarget");
+			}
+
+			static float current = 0.0f;
+			static RE::NiPoint3 lastPos;
 			const auto pos = player->GetPosition();
 			const float moved = std::hypot(pos.x - lastPos.x, pos.y - lastPos.y) / delta;
 			lastPos = pos;
 
-			const bool idle = moved < 5.0f && !player->IsSneaking() && !player->IsInCombat() &&
-			                  !player->AsActorState()->IsWeaponDrawn();
+			const bool sneak = player->IsSneaking();
+			const bool combat = player->IsInCombat();
+			const bool drawn = player->AsActorState()->IsWeaponDrawn();
+			const bool idle = moved < 5.0f && !sneak && !combat && !drawn;
 
-			const float scale = cam->parent->world.scale;
-			float target = 0.0f;
-			if (idle && scale > 0.0f) {
-				const float drop = cam->parent->world.translate.z + rest * scale - head->world.translate.z;
-				if (drop > threshold) target = drop * percent / 100.0f;
+			const float drop = cam->world.translate.z - head->world.translate.z;
+			const float goal = (idle && drop > threshold) ? drop * percent / 100.0f : 0.0f;
+			current += (goal - current) * std::min(1.0f, speed * delta);
+
+			const float z = cam->world.translate.z - current;
+			const float scale = root->world.scale > 0.0f ? root->world.scale : 1.0f;
+			target->local.translate = { 0.0f, 0.0f, (z - root->world.translate.z) / scale };
+			target->world.translate = { root->world.translate.x, root->world.translate.y, z };
+
+			if (doLog) {
+				Log("drop=" + std::to_string(drop) + " ha=" + std::to_string(current) +
+				    " move=" + std::to_string(moved) + " sneak=" + std::to_string(sneak) +
+				    " combat=" + std::to_string(combat) + " drawn=" + std::to_string(drawn));
 			}
-
-			const float previous = current;
-			current += (target - current) * std::min(1.0f, speed * delta);
-			if (current < 0.1f && target == 0.0f) current = 0.0f;
-			if (current == 0.0f && previous == 0.0f) return;
-
-			cam->local.translate.z = rest - (scale > 0.0f ? current / scale : 0.0f);
-			cam->world.translate.z = cam->parent->world.translate.z + cam->local.translate.z * scale;
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
 	};
@@ -87,5 +108,6 @@ SKSEPluginLoad(const SKSE::LoadInterface* skse)
 	SKSE::Init(skse);
 	REL::Relocation<std::uintptr_t> vtbl{ RE::VTABLE_PlayerCharacter[0] };
 	UpdateHook::func = vtbl.write_vfunc(0xAD, UpdateHook::thunk);
+	Log("IdleCam v2 da nap");
 	return true;
 }
