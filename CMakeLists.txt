@@ -29,3 +29,6 @@ if(NOT sdk_code EQUAL 0)
 endif()
 target_include_directories(IdleCam PRIVATE ${CMAKE_BINARY_DIR}/sdk)
 target_compile_definitions(IdleCam PRIVATE NOMINMAX)
+
+# chu tieng Viet co dau trong ma nguon
+target_compile_options(IdleCam PRIVATE /utf-8)

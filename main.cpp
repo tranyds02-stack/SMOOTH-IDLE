@@ -19,8 +19,12 @@ namespace
 
 	bool followUpDown = true;  // true: camera nhun theo dau; false: giu yen mot do cao
 	bool followSide = false;   // camera dich theo dau sang trai/phai, truoc/sau
+	bool english = false;      // ngon ngu menu: false = tieng Viet
 	float sideX = 0.0f;        // do dich ngang hien tai
 	float sideY = 0.0f;
+	float sidePercent = 100.0f;  // dich ngang bao nhieu % so voi dau
+	float lastShift = 0.0f;      // de ghi log
+	unsigned cameraCalls = 0;
 
 	void LoadIni()
 	{
@@ -37,6 +41,8 @@ namespace
 			if (key == "MinHeight") minHeight = value;
 			if (key == "FollowUpDown") followUpDown = value != 0.0f;
 			if (key == "FollowSide") followSide = value != 0.0f;
+			if (key == "English") english = value != 0.0f;
+			if (key == "SidePercent") sidePercent = value;
 		}
 	}
 
@@ -54,28 +60,57 @@ namespace
 		std::ofstream file("Data/SKSE/Plugins/IdleCam.ini", std::ios::trunc);
 		file << "Threshold=" << threshold << "\nPercent=" << percent
 		     << "\nSpeed=" << speed << "\nMinHeight=" << minHeight
-		     << "\nFollowUpDown=" << (followUpDown ? 1 : 0) << "\nFollowSide=" << (followSide ? 1 : 0) << '\n';
+		     << "\nFollowUpDown=" << (followUpDown ? 1 : 0) << "\nFollowSide=" << (followSide ? 1 : 0)
+		     << "\nEnglish=" << (english ? 1 : 0)
+		     << "\nSidePercent=" << sidePercent << '\n';
+	}
+
+	// chu thich khi re chuot vao o vua ve
+	void Tip(const char* vi, const char* en)
+	{
+		if (ImGuiMCP::IsItemHovered()) ImGuiMCP::SetTooltip("%s", english ? en : vi);
 	}
 
 	// trang cai dat trong SKSE Menu Framework
 	void __stdcall RenderMenu()
 	{
-		bool changed = false;
-		changed |= ImGuiMCP::Checkbox("Nhun theo dau len/xuong", &followUpDown);
-		changed |= ImGuiMCP::Checkbox("Theo dau trai/phai", &followSide);
-		changed |= ImGuiMCP::SliderFloat("Nguong dau", &threshold, 0.0f, 80.0f, "%.0f");
-		changed |= ImGuiMCP::SliderFloat("Muc ha (%)", &percent, 0.0f, 150.0f, "%.0f");
-		changed |= ImGuiMCP::SliderFloat("Toc do chuyen", &speed, 1.0f, 15.0f, "%.1f");
-		changed |= ImGuiMCP::SliderFloat("Do cao toi thieu", &minHeight, 0.0f, 120.0f, "%.0f");
-		if (ImGuiMCP::Button("Mac dinh")) {
+		bool changed = ImGuiMCP::Checkbox("English", &english);
+		Tip("Đổi menu sang tiếng Anh.",
+		    "Switch the menu to English.");
+		const auto t = [](const char* vi, const char* en) { return english ? en : vi; };
+		changed |= ImGuiMCP::Checkbox(t("Nhún theo đầu lên/xuống", "Follow head up/down"), &followUpDown);
+		Tip("Bật: camera đi theo từng cử động đầu.\nTắt: giữ yên độ cao, chỉ đổi khi đầu thay đổi nhiều.",
+		    "On: camera follows every head movement.\nOff: holds height until the head moves a lot.");
+		changed |= ImGuiMCP::Checkbox(t("Theo đầu trái/phải", "Follow head sideways"), &followSide);
+		Tip("Camera dịch sang trái/phải theo đầu khi idle.",
+		    "Camera shifts left/right with the head while idle.");
+		changed |= ImGuiMCP::SliderFloat(t("Ngưỡng đầu", "Head threshold"), &threshold, 0.0f, 80.0f, "%.0f");
+		Tip("Đầu phải thấp xuống hơn mức này thì camera mới hạ.",
+		    "The head must drop more than this before the camera lowers.");
+		changed |= ImGuiMCP::SliderFloat(t("Mức hạ (%)", "Lowering amount (%)"), &percent, 0.0f, 150.0f, "%.0f");
+		Tip("Camera hạ bao nhiêu so với độ thấp của đầu.",
+		    "How much the camera lowers compared with the head.");
+		changed |= ImGuiMCP::SliderFloat(t("Tốc độ chuyển", "Transition speed"), &speed, 1.0f, 15.0f, "%.1f");
+		Tip("Số càng lớn camera chuyển càng nhanh.",
+		    "Higher values move the camera faster.");
+		changed |= ImGuiMCP::SliderFloat(t("Độ cao tối thiểu", "Minimum height"), &minHeight, 0.0f, 120.0f, "%.0f");
+		Tip("Camera không xuống thấp hơn mức này so với chân.\nTăng lên nếu camera chui xuống đất.",
+		    "Lowest camera height above the feet.\nRaise it if the camera clips into the ground.");
+		changed |= ImGuiMCP::SliderFloat(t("Mức dịch trái/phải (%)", "Sideways amount (%)"), &sidePercent, 0.0f, 200.0f, "%.0f");
+		Tip("Camera dịch ngang nhiều hay ít so với đầu.",
+		    "How far the camera shifts compared with the head.");
+		if (ImGuiMCP::Button(t("Mặc định", "Reset to default"))) {
 			threshold = 20.0f;
 			percent = 100.0f;
 			speed = 5.0f;
 			minHeight = 50.0f;
 			followUpDown = true;
 			followSide = false;
+			sidePercent = 100.0f;
 			changed = true;
 		}
+		Tip("Trả mọi thông số về ban đầu.",
+		    "Restore all default values.");
 		if (changed) SaveIni();
 	}
 
@@ -85,13 +120,20 @@ namespace
 		static void thunk(RE::PlayerCamera* camera)
 		{
 			func(camera);
+			++cameraCalls;
+			lastShift = 0.0f;
 			if (std::abs(sideX) < 0.1f && std::abs(sideY) < 0.1f) return;
 			const auto root = camera->cameraRoot.get();
 			const auto state = camera->currentState.get();
 			if (!root || !state || state->id == RE::CameraState::kFirstPerson ||
 				state->id == RE::CameraState::kFree) return;
-			root->local.translate.x += sideX;
-			root->local.translate.y += sideY;
+			// cot 0 cua ma tran xoay la huong "ben phai" cua camera
+			const float rx = root->world.rotate.entry[0][0];
+			const float ry = root->world.rotate.entry[1][0];
+			const float shift = (sideX * rx + sideY * ry) * sidePercent / 100.0f;
+			lastShift = shift;
+			root->local.translate.x += shift * rx;
+			root->local.translate.y += shift * ry;
 			RE::NiUpdateData data{};
 			root->Update(data);
 		}
@@ -102,7 +144,7 @@ namespace
 	{
 		if (message->type == SKSE::MessagingInterface::kPostLoad && SKSEMenuFramework::IsInstalled()) {
 			SKSEMenuFramework::SetSection("Idle Camera");
-			SKSEMenuFramework::AddSectionItem("Cai dat", RenderMenu);
+			SKSEMenuFramework::AddSectionItem("Settings", RenderMenu);
 			Log("da them menu");
 		}
 	}
@@ -164,7 +206,7 @@ namespace
 			goal = held;
 
 			// dich ngang theo vi tri dau so voi tam nhan vat
-			const bool side = followSide && idle && drop > threshold;
+			const bool side = followSide && idle;
 			const float k = std::min(1.0f, speed * delta);
 			sideX += ((side ? head->world.translate.x - root->world.translate.x : 0.0f) - sideX) * k;
 			sideY += ((side ? head->world.translate.y - root->world.translate.y : 0.0f) - sideY) * k;
@@ -180,7 +222,8 @@ namespace
 			if (doLog) {
 				Log("drop=" + std::to_string(drop) + " ha=" + std::to_string(current) +
 				    " move=" + std::to_string(moved) + " sneak=" + std::to_string(sneak) +
-				    " combat=" + std::to_string(combat) + " drawn=" + std::to_string(drawn));
+				    " combat=" + std::to_string(combat) + " drawn=" + std::to_string(drawn) + " side=" + std::to_string(lastShift) +
+				    " camCalls=" + std::to_string(cameraCalls));
 			}
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
@@ -194,7 +237,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* skse)
 	UpdateHook::func = vtbl.write_vfunc(0xAD, UpdateHook::thunk);
 	REL::Relocation<std::uintptr_t> cameraVtbl{ RE::VTABLE_PlayerCamera[0] };
 	CameraHook::func = cameraVtbl.write_vfunc(0x2, CameraHook::thunk);
-	Log("IdleCam v4 da nap");
+	Log("IdleCam v6 da nap");
 	SKSE::GetMessagingInterface()->RegisterListener(OnMessage);
 	return true;
 }
