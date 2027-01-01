@@ -13,3 +13,4 @@ FetchContent_MakeAvailable(commonlib)
 include(${commonlib_SOURCE_DIR}/cmake/CommonLibSSE.cmake)
 
 add_commonlibsse_plugin(IdleCam USE_ADDRESS_LIBRARY SOURCES main.cpp)
+target_precompile_headers(IdleCam PRIVATE <SKSE/SKSE.h> <RE/Skyrim.h>)
