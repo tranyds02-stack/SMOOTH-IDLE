@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <filesystem>
+#include <map>
 #include <cmath>
 #include <fstream>
 #include <string>
@@ -18,7 +19,7 @@ namespace
 	float minHeight = 50.0f;  // camera khong xuong thap hon muc nay (tinh tu chan)
 
 	bool followUpDown = true;  // true: camera nhun theo dau; false: giu yen mot do cao
-	bool followSide = false;   // camera dich theo dau sang trai/phai, truoc/sau
+	bool followSide = true;    // camera dich theo dau sang trai/phai, truoc/sau
 	bool english = false;      // ngon ngu menu: false = tieng Viet
 	float sideX = 0.0f;        // do dich ngang hien tai
 	float sideY = 0.0f;
@@ -26,6 +27,7 @@ namespace
 	float groundHeight = 30.0f;  // dau thap hon muc nay thi bam xuong nguc (0 = tat)
 	float lastShift = 0.0f;      // de ghi log
 	unsigned cameraCalls = 0;
+	bool gameLoaded = false;     // da load save / game moi
 
 	void LoadIni()
 	{
@@ -83,9 +85,9 @@ namespace
 		changed |= ImGuiMCP::Checkbox(t("Nhún theo đầu lên/xuống", "Follow head up/down"), &followUpDown);
 		Tip("Bật: camera đi theo từng cử động đầu.\nTắt: giữ yên độ cao, chỉ đổi khi đầu thay đổi nhiều.",
 		    "On: camera follows every head movement.\nOff: holds height until the head moves a lot.");
-		changed |= ImGuiMCP::Checkbox(t("Theo đầu trái/phải", "Follow head sideways"), &followSide);
-		Tip("Camera dịch sang trái/phải theo đầu khi idle.",
-		    "Camera shifts left/right with the head while idle.");
+		changed |= ImGuiMCP::Checkbox(t("Bám theo đầu 360°", "Follow head 360°"), &followSide);
+		Tip("Camera lấy đầu làm tâm khi idle, xoay quanh vẫn hướng theo đầu.",
+		    "Camera centres on the head while idle, also while orbiting.");
 		changed |= ImGuiMCP::SliderFloat(t("Ngưỡng đầu", "Head threshold"), &threshold, 0.0f, 80.0f, "%.0f");
 		Tip("Đầu phải thấp xuống hơn mức này thì camera mới hạ.",
 		    "The head must drop more than this before the camera lowers.");
@@ -98,9 +100,9 @@ namespace
 		changed |= ImGuiMCP::SliderFloat(t("Độ cao tối thiểu", "Minimum height"), &minHeight, 0.0f, 120.0f, "%.0f");
 		Tip("Camera không xuống thấp hơn mức này so với chân.\nTăng lên nếu camera chui xuống đất.",
 		    "Lowest camera height above the feet.\nRaise it if the camera clips into the ground.");
-		changed |= ImGuiMCP::SliderFloat(t("Mức dịch trái/phải (%)", "Sideways amount (%)"), &sidePercent, 0.0f, 200.0f, "%.0f");
-		Tip("Camera dịch ngang nhiều hay ít so với đầu.",
-		    "How far the camera shifts compared with the head.");
+		changed |= ImGuiMCP::SliderFloat(t("Mức bám đầu (%)", "Head follow amount (%)"), &sidePercent, 0.0f, 200.0f, "%.0f");
+		Tip("100 = tâm camera đúng ở đầu, 0 = đứng ở giữa người.",
+		    "100 = pivot on the head, 0 = pivot on the body centre.");
 		changed |= ImGuiMCP::SliderFloat(t("Ngưỡng chạm đất", "Ground height"), &groundHeight, 0.0f, 60.0f, "%.0f");
 		Tip("Đầu thấp hơn mức này (tính từ chân) thì camera bám theo ngực thay vì đầu. 0 = tắt.",
 		    "When the head is lower than this above the feet, follow the chest instead. 0 = off.");
@@ -110,7 +112,7 @@ namespace
 			speed = 5.0f;
 			minHeight = 50.0f;
 			followUpDown = true;
-			followSide = false;
+			followSide = true;
 			sidePercent = 100.0f;
 			groundHeight = 30.0f;
 			changed = true;
@@ -120,34 +122,12 @@ namespace
 		if (changed) SaveIni();
 	}
 
-	// SmoothCam chi bam theo do cao, nen dich ngang phai lam sau khi camera cap nhat
-	struct CameraHook
-	{
-		static void thunk(RE::PlayerCamera* camera)
-		{
-			func(camera);
-			++cameraCalls;
-			lastShift = 0.0f;
-			if (std::abs(sideX) < 0.1f && std::abs(sideY) < 0.1f) return;
-			const auto root = camera->cameraRoot.get();
-			const auto state = camera->currentState.get();
-			if (!root || !state || state->id == RE::CameraState::kFirstPerson ||
-				state->id == RE::CameraState::kFree) return;
-			// cot 0 cua ma tran xoay la huong "ben phai" cua camera
-			const float rx = root->world.rotate.entry[0][0];
-			const float ry = root->world.rotate.entry[1][0];
-			const float shift = (sideX * rx + sideY * ry) * sidePercent / 100.0f;
-			lastShift = shift;
-			root->local.translate.x += shift * rx;
-			root->local.translate.y += shift * ry;
-			RE::NiUpdateData data{};
-			root->Update(data);
-		}
-		static inline REL::Relocation<decltype(thunk)> func;
-	};
-
 	void OnMessage(SKSE::MessagingInterface::Message* message)
 	{
+		if (message->type == SKSE::MessagingInterface::kPostLoadGame ||
+			message->type == SKSE::MessagingInterface::kNewGame) {
+			gameLoaded = true;
+		}
 		if (message->type == SKSE::MessagingInterface::kPostLoad && SKSEMenuFramework::IsInstalled()) {
 			SKSEMenuFramework::SetSection("Idle Camera");
 			SKSEMenuFramework::AddSectionItem("Settings", RenderMenu);
@@ -155,11 +135,72 @@ namespace
 		}
 	}
 
+	// Boc ben ngoai ham cap nhat cua trang thai camera (noi SmoothCam dat vi tri),
+	// roi dich camera theo dau theo ca hai truc ngang. Xoay quanh nhan vat van huong vao dau.
+	std::map<std::uintptr_t, std::uintptr_t> cameraOriginals;  // vtable -> ham truoc do
+
+	struct CameraHook
+	{
+		using Fn = void (*)(RE::TESCameraState*, RE::BSTSmartPointer<RE::TESCameraState>&);
+
+		static void thunk(RE::TESCameraState* state, RE::BSTSmartPointer<RE::TESCameraState>& next)
+		{
+			const auto it = cameraOriginals.find(*reinterpret_cast<std::uintptr_t*>(state));
+			if (it == cameraOriginals.end()) return;
+			reinterpret_cast<Fn>(it->second)(state, next);
+
+			++cameraCalls;
+			lastShift = 0.0f;
+			if (std::abs(sideX) < 0.1f && std::abs(sideY) < 0.1f) return;
+			const auto camera = RE::PlayerCamera::GetSingleton();
+			const auto root = camera ? camera->cameraRoot.get() : nullptr;
+			if (!root) return;
+
+			const float dx = sideX * sidePercent / 100.0f;
+			const float dy = sideY * sidePercent / 100.0f;
+			lastShift = std::hypot(dx, dy);
+			root->local.translate.x += dx;
+			root->local.translate.y += dy;
+			root->world.translate.x += dx;
+			root->world.translate.y += dy;
+			for (auto& child : root->GetChildren()) {
+				if (child) {
+					child->world.translate.x += dx;
+					child->world.translate.y += dy;
+				}
+			}
+			if (state->id == RE::CameraState::kThirdPerson || state->id == RE::CameraState::kFurniture) {
+				static_cast<RE::ThirdPersonState*>(state)->translation = root->local.translate;
+			}
+		}
+
+		// goi sau khi SmoothCam da gan hook cua no (sau khi load save)
+		static void Install()
+		{
+			static bool done = false;
+			if (done) return;
+			const auto camera = RE::PlayerCamera::GetSingleton();
+			if (!camera) return;
+			done = true;
+			for (const auto id : { RE::CameraState::kThirdPerson, RE::CameraState::kFurniture,
+					 RE::CameraState::kAnimated }) {
+				const auto state = camera->cameraStates[id].get();
+				if (!state) continue;
+				const auto address = *reinterpret_cast<std::uintptr_t*>(state);
+				if (cameraOriginals.contains(address)) continue;  // dung chung vtable
+				REL::Relocation<std::uintptr_t> vtbl{ address };
+				cameraOriginals[address] = vtbl.write_vfunc(0x3, thunk);
+			}
+			Log("da gan hook camera");
+		}
+	};
+
 	struct UpdateHook
 	{
 		static void thunk(RE::PlayerCharacter* player, float delta)
 		{
 			func(player, delta);
+			if (gameLoaded) CameraHook::Install();
 
 			static float timer = 2.0f;
 			if ((timer += delta) >= 2.0f) {
@@ -249,9 +290,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* skse)
 	SKSE::Init(skse);
 	REL::Relocation<std::uintptr_t> vtbl{ RE::VTABLE_PlayerCharacter[0] };
 	UpdateHook::func = vtbl.write_vfunc(0xAD, UpdateHook::thunk);
-	REL::Relocation<std::uintptr_t> cameraVtbl{ RE::VTABLE_PlayerCamera[0] };
-	CameraHook::func = cameraVtbl.write_vfunc(0x2, CameraHook::thunk);
-	Log("IdleCam v7 da nap");
+	Log("IdleCam v8 da nap");
 	SKSE::GetMessagingInterface()->RegisterListener(OnMessage);
 	return true;
 }
