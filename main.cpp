@@ -18,6 +18,7 @@ namespace
 
 	float minHeight = 50.0f;  // camera khong xuong thap hon muc nay (tinh tu chan)
 
+	bool followHeight = true;  // false: camera khong len/xuong chut nao
 	bool followUpDown = true;  // true: camera nhun theo dau; false: giu yen mot do cao
 	bool followSide = true;    // camera dich theo dau sang trai/phai, truoc/sau
 	bool english = false;      // ngon ngu menu: false = tieng Viet
@@ -42,6 +43,7 @@ namespace
 			if (key == "Percent") percent = value;
 			if (key == "Speed") speed = value;
 			if (key == "MinHeight") minHeight = value;
+			if (key == "FollowHeight") followHeight = value != 0.0f;
 			if (key == "FollowUpDown") followUpDown = value != 0.0f;
 			if (key == "FollowSide") followSide = value != 0.0f;
 			if (key == "English") english = value != 0.0f;
@@ -64,7 +66,7 @@ namespace
 		std::ofstream file("Data/SKSE/Plugins/IdleCam.ini", std::ios::trunc);
 		file << "Threshold=" << threshold << "\nPercent=" << percent
 		     << "\nSpeed=" << speed << "\nMinHeight=" << minHeight
-		     << "\nFollowUpDown=" << (followUpDown ? 1 : 0) << "\nFollowSide=" << (followSide ? 1 : 0)
+		     << "\nFollowHeight=" << (followHeight ? 1 : 0) << "\nFollowUpDown=" << (followUpDown ? 1 : 0) << "\nFollowSide=" << (followSide ? 1 : 0)
 		     << "\nEnglish=" << (english ? 1 : 0)
 		     << "\nSidePercent=" << sidePercent << "\nGroundHeight=" << groundHeight << '\n';
 	}
@@ -82,7 +84,10 @@ namespace
 		Tip("Đổi menu sang tiếng Anh.",
 		    "Switch the menu to English.");
 		const auto t = [](const char* vi, const char* en) { return english ? en : vi; };
-		changed |= ImGuiMCP::Checkbox(t("Nhún theo đầu lên/xuống", "Follow head up/down"), &followUpDown);
+		changed |= ImGuiMCP::Checkbox(t("Camera lên/xuống theo đầu", "Camera height follows head"), &followHeight);
+		Tip("Tắt: camera giữ độ cao bình thường, không hạ khi ngồi/nằm.",
+		    "Off: camera keeps its normal height, also when sitting or lying.");
+		changed |= ImGuiMCP::Checkbox(t("Bám từng cử động lên/xuống", "Track every up/down movement"), &followUpDown);
 		Tip("Bật: camera đi theo từng cử động đầu.\nTắt: giữ yên độ cao, chỉ đổi khi đầu thay đổi nhiều.",
 		    "On: camera follows every head movement.\nOff: holds height until the head moves a lot.");
 		changed |= ImGuiMCP::Checkbox(t("Bám theo đầu 360°", "Follow head 360°"), &followSide);
@@ -111,6 +116,7 @@ namespace
 			percent = 100.0f;
 			speed = 5.0f;
 			minHeight = 50.0f;
+			followHeight = true;
 			followUpDown = true;
 			followSide = true;
 			sidePercent = 100.0f;
@@ -252,7 +258,7 @@ namespace
 			const auto focus = onGround && chest ? chest : head;
 
 			const float drop = cam->world.translate.z - focus->world.translate.z;
-			float goal = (idle && drop > threshold) ? drop * percent / 100.0f : 0.0f;
+			float goal = (followHeight && idle && drop > threshold) ? drop * percent / 100.0f : 0.0f;
 
 			// tat "nhun": chi doi do cao khi thay doi lon (vd tu ngoi sang nam)
 			static float held = 0.0f;
@@ -290,7 +296,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* skse)
 	SKSE::Init(skse);
 	REL::Relocation<std::uintptr_t> vtbl{ RE::VTABLE_PlayerCharacter[0] };
 	UpdateHook::func = vtbl.write_vfunc(0xAD, UpdateHook::thunk);
-	Log("IdleCam v8 da nap");
+	Log("IdleCam v9 da nap");
 	SKSE::GetMessagingInterface()->RegisterListener(OnMessage);
 	return true;
 }
