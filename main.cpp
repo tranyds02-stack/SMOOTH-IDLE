@@ -23,6 +23,7 @@ namespace
 	float sideX = 0.0f;        // do dich ngang hien tai
 	float sideY = 0.0f;
 	float sidePercent = 100.0f;  // dich ngang bao nhieu % so voi dau
+	float groundHeight = 30.0f;  // dau thap hon muc nay thi bam xuong nguc (0 = tat)
 	float lastShift = 0.0f;      // de ghi log
 	unsigned cameraCalls = 0;
 
@@ -43,6 +44,7 @@ namespace
 			if (key == "FollowSide") followSide = value != 0.0f;
 			if (key == "English") english = value != 0.0f;
 			if (key == "SidePercent") sidePercent = value;
+			if (key == "GroundHeight") groundHeight = value;
 		}
 	}
 
@@ -62,7 +64,7 @@ namespace
 		     << "\nSpeed=" << speed << "\nMinHeight=" << minHeight
 		     << "\nFollowUpDown=" << (followUpDown ? 1 : 0) << "\nFollowSide=" << (followSide ? 1 : 0)
 		     << "\nEnglish=" << (english ? 1 : 0)
-		     << "\nSidePercent=" << sidePercent << '\n';
+		     << "\nSidePercent=" << sidePercent << "\nGroundHeight=" << groundHeight << '\n';
 	}
 
 	// chu thich khi re chuot vao o vua ve
@@ -99,6 +101,9 @@ namespace
 		changed |= ImGuiMCP::SliderFloat(t("Mức dịch trái/phải (%)", "Sideways amount (%)"), &sidePercent, 0.0f, 200.0f, "%.0f");
 		Tip("Camera dịch ngang nhiều hay ít so với đầu.",
 		    "How far the camera shifts compared with the head.");
+		changed |= ImGuiMCP::SliderFloat(t("Ngưỡng chạm đất", "Ground height"), &groundHeight, 0.0f, 60.0f, "%.0f");
+		Tip("Đầu thấp hơn mức này (tính từ chân) thì camera bám theo ngực thay vì đầu. 0 = tắt.",
+		    "When the head is lower than this above the feet, follow the chest instead. 0 = off.");
 		if (ImGuiMCP::Button(t("Mặc định", "Reset to default"))) {
 			threshold = 20.0f;
 			percent = 100.0f;
@@ -107,6 +112,7 @@ namespace
 			followUpDown = true;
 			followSide = false;
 			sidePercent = 100.0f;
+			groundHeight = 30.0f;
 			changed = true;
 		}
 		Tip("Trả mọi thông số về ban đầu.",
@@ -197,7 +203,14 @@ namespace
 			const bool drawn = player->AsActorState()->IsWeaponDrawn();
 			const bool idle = moved < 5.0f && !sneak && !combat && !drawn;
 
-			const float drop = cam->world.translate.z - head->world.translate.z;
+			// dau sat dat thi bam xuong nguc; cong 10 khi quay lai de khoi nhap nhay
+			static bool onGround = false;
+			const float headHeight = head->world.translate.z - root->world.translate.z;
+			onGround = headHeight < groundHeight + (onGround ? 10.0f : 0.0f) && groundHeight > 0.0f;
+			const auto chest = root->GetObjectByName("NPC Spine2 [Spn2]");
+			const auto focus = onGround && chest ? chest : head;
+
+			const float drop = cam->world.translate.z - focus->world.translate.z;
 			float goal = (idle && drop > threshold) ? drop * percent / 100.0f : 0.0f;
 
 			// tat "nhun": chi doi do cao khi thay doi lon (vd tu ngoi sang nam)
@@ -223,7 +236,8 @@ namespace
 				Log("drop=" + std::to_string(drop) + " ha=" + std::to_string(current) +
 				    " move=" + std::to_string(moved) + " sneak=" + std::to_string(sneak) +
 				    " combat=" + std::to_string(combat) + " drawn=" + std::to_string(drawn) + " side=" + std::to_string(lastShift) +
-				    " camCalls=" + std::to_string(cameraCalls));
+				    " camCalls=" + std::to_string(cameraCalls) + " dau=" + std::to_string(headHeight) +
+				    " chamDat=" + std::to_string(onGround));
 			}
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
@@ -237,7 +251,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* skse)
 	UpdateHook::func = vtbl.write_vfunc(0xAD, UpdateHook::thunk);
 	REL::Relocation<std::uintptr_t> cameraVtbl{ RE::VTABLE_PlayerCamera[0] };
 	CameraHook::func = cameraVtbl.write_vfunc(0x2, CameraHook::thunk);
-	Log("IdleCam v6 da nap");
+	Log("IdleCam v7 da nap");
 	SKSE::GetMessagingInterface()->RegisterListener(OnMessage);
 	return true;
 }
