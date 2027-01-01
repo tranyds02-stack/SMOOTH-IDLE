@@ -1,9 +1,12 @@
 #include <RE/Skyrim.h>
 #include <SKSE/SKSE.h>
 #include <algorithm>
+#include <atomic>
+#include <filesystem>
 #include <cmath>
 #include <fstream>
 #include <string>
+#include <SKSEMenuFramework.h>
 
 namespace
 {
@@ -11,6 +14,13 @@ namespace
 	float threshold = 20.0f;  // dau thap hon bao nhieu thi bat dau ha
 	float percent = 100.0f;   // ha bao nhieu % so voi do thap cua dau
 	float speed = 5.0f;       // cang lon chuyen cang nhanh
+
+	float minHeight = 50.0f;  // camera khong xuong thap hon muc nay (tinh tu chan)
+
+	bool followUpDown = true;  // true: camera nhun theo dau; false: giu yen mot do cao
+	bool followSide = false;   // camera dich theo dau sang trai/phai, truoc/sau
+	float sideX = 0.0f;        // do dich ngang hien tai
+	float sideY = 0.0f;
 
 	void LoadIni()
 	{
@@ -24,6 +34,9 @@ namespace
 			if (key == "Threshold") threshold = value;
 			if (key == "Percent") percent = value;
 			if (key == "Speed") speed = value;
+			if (key == "MinHeight") minHeight = value;
+			if (key == "FollowUpDown") followUpDown = value != 0.0f;
+			if (key == "FollowSide") followSide = value != 0.0f;
 		}
 	}
 
@@ -34,6 +47,64 @@ namespace
 		std::ofstream file("Data/SKSE/Plugins/IdleCam.log", first ? std::ios::trunc : std::ios::app);
 		first = false;
 		file << text << '\n';
+	}
+
+	void SaveIni()
+	{
+		std::ofstream file("Data/SKSE/Plugins/IdleCam.ini", std::ios::trunc);
+		file << "Threshold=" << threshold << "\nPercent=" << percent
+		     << "\nSpeed=" << speed << "\nMinHeight=" << minHeight
+		     << "\nFollowUpDown=" << (followUpDown ? 1 : 0) << "\nFollowSide=" << (followSide ? 1 : 0) << '\n';
+	}
+
+	// trang cai dat trong SKSE Menu Framework
+	void __stdcall RenderMenu()
+	{
+		bool changed = false;
+		changed |= ImGuiMCP::Checkbox("Nhun theo dau len/xuong", &followUpDown);
+		changed |= ImGuiMCP::Checkbox("Theo dau trai/phai", &followSide);
+		changed |= ImGuiMCP::SliderFloat("Nguong dau", &threshold, 0.0f, 80.0f, "%.0f");
+		changed |= ImGuiMCP::SliderFloat("Muc ha (%)", &percent, 0.0f, 150.0f, "%.0f");
+		changed |= ImGuiMCP::SliderFloat("Toc do chuyen", &speed, 1.0f, 15.0f, "%.1f");
+		changed |= ImGuiMCP::SliderFloat("Do cao toi thieu", &minHeight, 0.0f, 120.0f, "%.0f");
+		if (ImGuiMCP::Button("Mac dinh")) {
+			threshold = 20.0f;
+			percent = 100.0f;
+			speed = 5.0f;
+			minHeight = 50.0f;
+			followUpDown = true;
+			followSide = false;
+			changed = true;
+		}
+		if (changed) SaveIni();
+	}
+
+	// SmoothCam chi bam theo do cao, nen dich ngang phai lam sau khi camera cap nhat
+	struct CameraHook
+	{
+		static void thunk(RE::PlayerCamera* camera)
+		{
+			func(camera);
+			if (std::abs(sideX) < 0.1f && std::abs(sideY) < 0.1f) return;
+			const auto root = camera->cameraRoot.get();
+			const auto state = camera->currentState.get();
+			if (!root || !state || state->id == RE::CameraState::kFirstPerson ||
+				state->id == RE::CameraState::kFree) return;
+			root->local.translate.x += sideX;
+			root->local.translate.y += sideY;
+			RE::NiUpdateData data{};
+			root->Update(data);
+		}
+		static inline REL::Relocation<decltype(thunk)> func;
+	};
+
+	void OnMessage(SKSE::MessagingInterface::Message* message)
+	{
+		if (message->type == SKSE::MessagingInterface::kPostLoad && SKSEMenuFramework::IsInstalled()) {
+			SKSEMenuFramework::SetSection("Idle Camera");
+			SKSEMenuFramework::AddSectionItem("Cai dat", RenderMenu);
+			Log("da them menu");
+		}
 	}
 
 	struct UpdateHook
@@ -85,10 +156,23 @@ namespace
 			const bool idle = moved < 5.0f && !sneak && !combat && !drawn;
 
 			const float drop = cam->world.translate.z - head->world.translate.z;
-			const float goal = (idle && drop > threshold) ? drop * percent / 100.0f : 0.0f;
+			float goal = (idle && drop > threshold) ? drop * percent / 100.0f : 0.0f;
+
+			// tat "nhun": chi doi do cao khi thay doi lon (vd tu ngoi sang nam)
+			static float held = 0.0f;
+			if (followUpDown || goal == 0.0f || std::abs(goal - held) > 15.0f) held = goal;
+			goal = held;
+
+			// dich ngang theo vi tri dau so voi tam nhan vat
+			const bool side = followSide && idle && drop > threshold;
+			const float k = std::min(1.0f, speed * delta);
+			sideX += ((side ? head->world.translate.x - root->world.translate.x : 0.0f) - sideX) * k;
+			sideY += ((side ? head->world.translate.y - root->world.translate.y : 0.0f) - sideY) * k;
 			current += (goal - current) * std::min(1.0f, speed * delta);
 
-			const float z = cam->world.translate.z - current;
+			const float floorZ = std::min(cam->world.translate.z,
+				root->world.translate.z + minHeight * root->world.scale);
+			const float z = std::max(cam->world.translate.z - current, floorZ);
 			const float scale = root->world.scale > 0.0f ? root->world.scale : 1.0f;
 			target->local.translate = { 0.0f, 0.0f, (z - root->world.translate.z) / scale };
 			target->world.translate = { root->world.translate.x, root->world.translate.y, z };
@@ -108,6 +192,9 @@ SKSEPluginLoad(const SKSE::LoadInterface* skse)
 	SKSE::Init(skse);
 	REL::Relocation<std::uintptr_t> vtbl{ RE::VTABLE_PlayerCharacter[0] };
 	UpdateHook::func = vtbl.write_vfunc(0xAD, UpdateHook::thunk);
-	Log("IdleCam v2 da nap");
+	REL::Relocation<std::uintptr_t> cameraVtbl{ RE::VTABLE_PlayerCamera[0] };
+	CameraHook::func = cameraVtbl.write_vfunc(0x2, CameraHook::thunk);
+	Log("IdleCam v4 da nap");
+	SKSE::GetMessagingInterface()->RegisterListener(OnMessage);
 	return true;
 }
