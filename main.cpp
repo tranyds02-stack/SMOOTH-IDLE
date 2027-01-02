@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <atomic>
 #include <filesystem>
-#include <map>
 #include <cmath>
 #include <fstream>
 #include <string>
@@ -29,6 +28,14 @@ namespace
 	float lastShift = 0.0f;      // de ghi log
 	unsigned cameraCalls = 0;
 	bool gameLoaded = false;     // da load save / game moi
+	int cinemaMode = -1;         // -1: tu nhan CINEMACAM, 0: tat, 1: bat
+	float heightShift = 0.0f;    // che do CINEMACAM: ha thang camera bay nhieu
+
+	// che do CINEMACAM: no tu dat camera nen plugin phai tu ha, khong nho SmoothCam
+	bool Direct()
+	{
+		return cinemaMode < 0 ? GetModuleHandleA("Cinemacam.dll") != nullptr : cinemaMode != 0;
+	}
 
 	void LoadIni()
 	{
@@ -49,6 +56,7 @@ namespace
 			if (key == "English") english = value != 0.0f;
 			if (key == "SidePercent") sidePercent = value;
 			if (key == "GroundHeight") groundHeight = value;
+			if (key == "CinemacamMode") cinemaMode = static_cast<int>(value);
 		}
 	}
 
@@ -68,7 +76,8 @@ namespace
 		     << "\nSpeed=" << speed << "\nMinHeight=" << minHeight
 		     << "\nFollowHeight=" << (followHeight ? 1 : 0) << "\nFollowUpDown=" << (followUpDown ? 1 : 0) << "\nFollowSide=" << (followSide ? 1 : 0)
 		     << "\nEnglish=" << (english ? 1 : 0)
-		     << "\nSidePercent=" << sidePercent << "\nGroundHeight=" << groundHeight << '\n';
+		     << "\nSidePercent=" << sidePercent << "\nGroundHeight=" << groundHeight
+		     << "\nCinemacamMode=" << cinemaMode << '\n';
 	}
 
 	// chu thich khi re chuot vao o vua ve
@@ -111,6 +120,13 @@ namespace
 		changed |= ImGuiMCP::SliderFloat(t("Ngưỡng chạm đất", "Ground height"), &groundHeight, 0.0f, 60.0f, "%.0f");
 		Tip("Đầu thấp hơn mức này (tính từ chân) thì camera bám theo ngực thay vì đầu. 0 = tắt.",
 		    "When the head is lower than this above the feet, follow the chest instead. 0 = off.");
+		bool cinema = Direct();
+		if (ImGuiMCP::Checkbox(t("Chế độ CINEMACAM", "CINEMACAM mode"), &cinema)) {
+			cinemaMode = cinema ? 1 : 0;
+			changed = true;
+		}
+		Tip("Bật khi dùng camera của CINEMACAM, tắt khi dùng SmoothCam.",
+		    "On when CINEMACAM drives the camera, off when SmoothCam does.");
 		if (ImGuiMCP::Button(t("Mặc định", "Reset to default"))) {
 			threshold = 20.0f;
 			percent = 100.0f;
@@ -121,6 +137,7 @@ namespace
 			followSide = true;
 			sidePercent = 100.0f;
 			groundHeight = 30.0f;
+			cinemaMode = -1;
 			changed = true;
 		}
 		Tip("Trả mọi thông số về ban đầu.",
@@ -141,63 +158,70 @@ namespace
 		}
 	}
 
-	// Boc ben ngoai ham cap nhat cua trang thai camera (noi SmoothCam dat vi tri),
-	// roi dich camera theo dau theo ca hai truc ngang. Xoay quanh nhan vat van huong vao dau.
-	std::map<std::uintptr_t, std::uintptr_t> cameraOriginals;  // vtable -> ham truoc do
-
+	// Boc ben ngoai lenh goi cap nhat camera cua game, nen chay sau ca SmoothCam va
+	// CINEMACAM, roi dich camera da dat xong.
 	struct CameraHook
 	{
-		using Fn = void (*)(RE::TESCameraState*, RE::BSTSmartPointer<RE::TESCameraState>&);
+		static inline REL::Relocation<void (*)(RE::PlayerCamera*)> original;
+		static inline RE::NiPointer<RE::NiNode> movedRoot;
+		static inline RE::NiPoint3 base;
+		static inline RE::NiPoint3 applied;
 
-		static void thunk(RE::TESCameraState* state, RE::BSTSmartPointer<RE::TESCameraState>& next)
+		static void thunk(RE::PlayerCamera* camera)
 		{
-			const auto it = cameraOriginals.find(*reinterpret_cast<std::uintptr_t*>(state));
-			if (it == cameraOriginals.end()) return;
-			reinterpret_cast<Fn>(it->second)(state, next);
-
-			++cameraCalls;
-			lastShift = 0.0f;
-			if (std::abs(sideX) < 0.1f && std::abs(sideY) < 0.1f) return;
-			const auto camera = RE::PlayerCamera::GetSingleton();
-			const auto root = camera ? camera->cameraRoot.get() : nullptr;
-			if (!root) return;
-
-			const float dx = sideX * sidePercent / 100.0f;
-			const float dy = sideY * sidePercent / 100.0f;
-			lastShift = std::hypot(dx, dy);
-			root->local.translate.x += dx;
-			root->local.translate.y += dy;
-			root->world.translate.x += dx;
-			root->world.translate.y += dy;
-			for (auto& child : root->GetChildren()) {
-				if (child) {
-					child->world.translate.x += dx;
-					child->world.translate.y += dy;
-				}
-			}
-			if (state->id == RE::CameraState::kThirdPerson || state->id == RE::CameraState::kFurniture) {
-				static_cast<RE::ThirdPersonState*>(state)->translation = root->local.translate;
-			}
+			Undo();  // tra lai phan dich cua khung truoc de khong bi cong don
+			original(camera);
+			Apply(camera);
 		}
 
-		// goi sau khi SmoothCam da gan hook cua no (sau khi load save)
+		static void Undo()
+		{
+			if (movedRoot && movedRoot->local.translate.GetSquaredDistance(applied) < 0.0001f) {
+				movedRoot->local.translate = base;
+				RE::NiUpdateData data{};
+				movedRoot->Update(data);
+			}
+			movedRoot.reset();
+		}
+
+		static void Apply(RE::PlayerCamera* camera)
+		{
+			++cameraCalls;
+			lastShift = 0.0f;
+			const auto root = camera ? camera->cameraRoot.get() : nullptr;
+			const auto state = camera ? camera->currentState.get() : nullptr;
+			if (!root || !state) return;
+			if (state->id != RE::CameraState::kThirdPerson && state->id != RE::CameraState::kFurniture &&
+				state->id != RE::CameraState::kAnimated) return;
+
+			RE::NiPoint3 shift{ sideX * sidePercent / 100.0f, sideY * sidePercent / 100.0f,
+				Direct() ? -heightShift : 0.0f };
+			if (shift.SqrLength() < 0.01f) return;
+			lastShift = shift.Length();
+
+			auto localShift = shift;
+			if (root->parent) localShift = root->parent->world.rotate.Transpose() * shift;
+			base = root->local.translate;
+			applied = base + localShift;
+			root->local.translate = applied;
+			movedRoot.reset(root);
+			RE::NiUpdateData data{};
+			root->Update(data);
+		}
+
+		// goi sau khi load save, luc SmoothCam / CINEMACAM da gan hook xong
 		static void Install()
 		{
 			static bool done = false;
 			if (done) return;
-			const auto camera = RE::PlayerCamera::GetSingleton();
-			if (!camera) return;
 			done = true;
-			for (const auto id : { RE::CameraState::kThirdPerson, RE::CameraState::kFurniture,
-					 RE::CameraState::kAnimated }) {
-				const auto state = camera->cameraStates[id].get();
-				if (!state) continue;
-				const auto address = *reinterpret_cast<std::uintptr_t*>(state);
-				if (cameraOriginals.contains(address)) continue;  // dung chung vtable
-				REL::Relocation<std::uintptr_t> vtbl{ address };
-				cameraOriginals[address] = vtbl.write_vfunc(0x3, thunk);
+			REL::Relocation<std::uintptr_t> site{ RELOCATION_ID(49852, 50784), 0x1A6 };
+			if (*reinterpret_cast<std::uint8_t*>(site.address()) != 0xE8) {
+				Log("khong gan duoc hook camera");
+				return;
 			}
-			Log("da gan hook camera");
+			original = SKSE::GetTrampoline().write_call<5>(site.address(), thunk);
+			Log(std::string("da gan hook camera, cinemacam=") + std::to_string(Direct()));
 		}
 	};
 
@@ -276,8 +300,12 @@ namespace
 				root->world.translate.z + minHeight * root->world.scale);
 			const float z = std::max(cam->world.translate.z - current, floorZ);
 			const float scale = root->world.scale > 0.0f ? root->world.scale : 1.0f;
-			target->local.translate = { 0.0f, 0.0f, (z - root->world.translate.z) / scale };
-			target->world.translate = { root->world.translate.x, root->world.translate.y, z };
+			// CINEMACAM: node giu nguyen do cao, phan ha lam trong CameraHook
+			const bool direct = Direct();
+			heightShift = direct ? cam->world.translate.z - z : 0.0f;
+			const float nodeZ = direct ? cam->world.translate.z : z;
+			target->local.translate = { 0.0f, 0.0f, (nodeZ - root->world.translate.z) / scale };
+			target->world.translate = { root->world.translate.x, root->world.translate.y, nodeZ };
 
 			if (doLog) {
 				Log("drop=" + std::to_string(drop) + " ha=" + std::to_string(current) +
@@ -294,9 +322,10 @@ namespace
 SKSEPluginLoad(const SKSE::LoadInterface* skse)
 {
 	SKSE::Init(skse);
+	SKSE::AllocTrampoline(64);
 	REL::Relocation<std::uintptr_t> vtbl{ RE::VTABLE_PlayerCharacter[0] };
 	UpdateHook::func = vtbl.write_vfunc(0xAD, UpdateHook::thunk);
-	Log("IdleCam v9 da nap");
+	Log("IdleCam v10 da nap");
 	SKSE::GetMessagingInterface()->RegisterListener(OnMessage);
 	return true;
 }
